@@ -1,6 +1,6 @@
 mod chapters;
 
-use crate::urls;
+use crate::{cache, urls};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -25,6 +25,11 @@ static NEXT_PLAYER_ID: AtomicU64 = AtomicU64::new(0);
 /// yt-dlp format selector capping streamed video at 720p. The muxed-stream
 /// fallback is capped too, so no branch can silently pull a larger rendition.
 const YTDL_FORMAT_MAX_720P: &str = "bv*[height<=720]+ba/b[height<=720]";
+
+/// `YouTube` answers 403 for the first few seconds of a stream URL's life.
+/// yt-dlp's own downloader waits that out, but mpv opens the URL immediately,
+/// so have ffmpeg retry with backoff (0, 1, 3, 7 s) instead of giving up.
+const STREAM_RETRY_OPTIONS: &str = "reconnect_on_http_error=403,reconnect_delay_max=8";
 
 /// Errors produced while launching media playback.
 #[derive(Debug, Error)]
@@ -186,6 +191,13 @@ fn stream_command(url: &str, title: &str) -> Command {
     let mut command = mpv_base_command(title);
     command
         .arg(format!("--ytdl-format={YTDL_FORMAT_MAX_720P}"))
+        .arg(format!("--stream-lavf-o={STREAM_RETRY_OPTIONS}"))
+        // Same cookies as downloads, so YouTube's bot check treats both alike.
+        // The `-append` form takes the value verbatim, commas included.
+        .arg(format!(
+            "--ytdl-raw-options-append=cookies-from-browser={}",
+            cache::cookies_browser()
+        ))
         .arg(url);
     command
 }
@@ -301,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_command_caps_resolution_at_720p() {
+    fn stream_command_sets_expected_flags() {
         let command = stream_command("https://www.youtube.com/watch?v=abc", "Example Title");
         let args = command
             .get_args()
@@ -309,6 +321,13 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert!(args.contains(&"--ytdl-format=bv*[height<=720]+ba/b[height<=720]".to_string()));
+        assert!(args.contains(
+            &"--stream-lavf-o=reconnect_on_http_error=403,reconnect_delay_max=8".to_string()
+        ));
+        assert!(args.contains(&format!(
+            "--ytdl-raw-options-append=cookies-from-browser={}",
+            crate::cache::cookies_browser()
+        )));
         assert_eq!(
             args.last().map(String::as_str),
             Some("https://www.youtube.com/watch?v=abc")
