@@ -28,7 +28,9 @@ use cards::{
     refresh_video_download_failed_badge, refresh_video_downloaded_badge,
     refresh_video_downloading_badge, sync_watch_later_card, update_watch_later_toggles,
 };
-use summary_generator::{SummaryGenerator, maybe_prefetch_summary_for_watch_later};
+use summary_generator::{
+    PrefetchTrigger, SummaryGenerator, maybe_prefetch_summary_for_watch_later,
+};
 
 struct AppState {
     videos: IndexMap<String, Video>,
@@ -473,6 +475,12 @@ fn start_tracked_download(
 
         if succeeded && still_wanted {
             refresh_video_downloaded_badge(&ui_context, &video_id);
+            maybe_prefetch_summary_for_watch_later(
+                &state_rc,
+                &ui_context,
+                &video_id,
+                PrefetchTrigger::DownloadFinished,
+            );
         } else {
             refresh_video_download_failed_badge(&ui_context, &video_id);
         }
@@ -716,7 +724,12 @@ fn perform_watch_later_toggle(
     );
     sync_watch_later_card(state_rc, ui_context, video_id);
     if added {
-        maybe_prefetch_summary_for_watch_later(state_rc, ui_context, video_id);
+        maybe_prefetch_summary_for_watch_later(
+            state_rc,
+            ui_context,
+            video_id,
+            PrefetchTrigger::WatchLaterAdded,
+        );
         if needs_download {
             start_tracked_download(state_rc, ui_context, video_id, video_title);
         }

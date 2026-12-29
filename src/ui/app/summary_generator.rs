@@ -17,14 +17,21 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::runtime::Runtime;
 
-const TRANSCRIPT_FALLBACK_NOTICE: &str =
-    "No AI provider was available; showing the raw transcript instead.\n\n";
+/// What caused an automatic summary attempt. Each trigger gets one attempt per
+/// video and session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum PrefetchTrigger {
+    /// The video was added to Watch Later.
+    WatchLaterAdded,
+    /// The video's download finished, so its subtitles may now be on disk.
+    DownloadFinished,
+}
 
 /// Configures request guards for starting summary generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SummaryGenerationMode {
     /// Skip generation if a summary exists or one is already running.
-    Prefetch,
+    Prefetch(PrefetchTrigger),
     /// Start a new generation for explicit user actions (still refuses to run
     /// concurrently with another generation for the same video).
     Interactive,
@@ -53,10 +60,11 @@ pub(super) struct SummaryGenerator {
     http_client: reqwest::Client,
     config: Arc<Config>,
     summaries_in_progress: Rc<RefCell<HashSet<String>>>,
-    /// Videos already prefetched once this session. Prefetches call paid AI
-    /// providers, so toggling Watch Later repeatedly (or retrying after a
-    /// failure) must never re-bill; explicit user actions still can.
-    prefetch_attempted: Rc<RefCell<HashSet<String>>>,
+    /// Prefetches already attempted this session. Prefetches call paid AI
+    /// providers, so toggling Watch Later repeatedly must never re-bill. A failed
+    /// prefetch gets a single retry once the download finishes; explicit user
+    /// actions are unlimited.
+    prefetch_attempted: Rc<RefCell<HashSet<(String, PrefetchTrigger)>>>,
 }
 
 impl SummaryGenerator {
@@ -204,7 +212,7 @@ impl SummaryGenerationTask {
 fn prepare_summary_generation_video(
     state: &AppState,
     summaries_in_progress: &mut HashSet<String>,
-    prefetch_attempted: &mut HashSet<String>,
+    prefetch_attempted: &mut HashSet<(String, PrefetchTrigger)>,
     video_id: &str,
     mode: SummaryGenerationMode,
 ) -> Result<Video, StartSummaryGenerationError> {
@@ -212,18 +220,17 @@ fn prepare_summary_generation_video(
         return Err(StartSummaryGenerationError::MissingVideo);
     };
 
-    if matches!(mode, SummaryGenerationMode::Prefetch) {
-        if video.has_ai_summary() {
-            return Err(StartSummaryGenerationError::AlreadyCached);
-        }
-        // First prefetch for this video claims the once-per-session slot;
-        // later ones are refused so repeated Watch Later toggles never re-bill.
-        if !prefetch_attempted.insert(video_id.to_string()) {
-            return Err(StartSummaryGenerationError::AlreadyAttempted);
-        }
+    if matches!(mode, SummaryGenerationMode::Prefetch(_)) && video.has_ai_summary() {
+        return Err(StartSummaryGenerationError::AlreadyCached);
     }
     if summaries_in_progress.contains(video_id) {
         return Err(StartSummaryGenerationError::AlreadyInProgress);
+    }
+    // Claimed last, so a prefetch refused above does not use up its attempt.
+    if let SummaryGenerationMode::Prefetch(trigger) = mode
+        && !prefetch_attempted.insert((video_id.to_string(), trigger))
+    {
+        return Err(StartSummaryGenerationError::AlreadyAttempted);
     }
 
     summaries_in_progress.insert(video_id.to_string());
@@ -234,10 +241,13 @@ pub(super) fn maybe_prefetch_summary_for_watch_later(
     state_rc: &Rc<RefCell<AppState>>,
     ui_context: &AppContext,
     video_id: &str,
+    trigger: PrefetchTrigger,
 ) {
     let summary_generator = ui_context.summary_generator.clone();
+    let downloaded_at_start = state_rc.borrow().downloaded_video_ids.contains(video_id);
     let generation_task =
-        match summary_generator.start(state_rc, video_id, SummaryGenerationMode::Prefetch) {
+        match summary_generator.start(state_rc, video_id, SummaryGenerationMode::Prefetch(trigger))
+        {
             Ok(task) => task,
             Err(StartSummaryGenerationError::MissingVideo) => {
                 error!("Cannot prefetch summary for missing video {video_id}");
@@ -266,8 +276,9 @@ pub(super) fn maybe_prefetch_summary_for_watch_later(
                 ) {
                     error!("Failed to cache prefetched summary for {video_id}: {cache_error}");
                 }
+                return;
             }
-            Ok(SummaryOutcome::TranscriptOnly(transcript)) => {
+            Ok(SummaryOutcome::TranscriptOnly { transcript, .. }) => {
                 info!("Prefetch for {video_id} produced only a transcript; not cached as summary");
                 summary_generator.cache_transcript_fallback(&state_rc, &video_id, transcript);
             }
@@ -275,6 +286,19 @@ pub(super) fn maybe_prefetch_summary_for_watch_later(
                 summary_generator.clear_in_progress(&video_id);
                 error!("Failed to prefetch summary for {video_id}: {generation_error}");
             }
+        }
+
+        // A download that finished during this attempt had its own prefetch
+        // refused as already in progress, so run that retry now.
+        let downloaded_meanwhile =
+            !downloaded_at_start && state_rc.borrow().downloaded_video_ids.contains(&video_id);
+        if downloaded_meanwhile {
+            maybe_prefetch_summary_for_watch_later(
+                &state_rc,
+                &ui_context,
+                &video_id,
+                PrefetchTrigger::DownloadFinished,
+            );
         }
     });
 }
@@ -324,8 +348,14 @@ fn start_summary_generation_for_dialog(
                     error!("Failed to cache interactive summary for {video_id}: {cache_error}");
                 }
             }
-            Ok(SummaryOutcome::TranscriptOnly(transcript)) => {
-                buffer.set_text(&format!("{TRANSCRIPT_FALLBACK_NOTICE}{transcript}"));
+            Ok(SummaryOutcome::TranscriptOnly {
+                transcript,
+                openrouter_error,
+            }) => {
+                buffer.set_text(&format!(
+                    "AI summary failed; showing the raw transcript instead.\n\
+                     {openrouter_error}\n\n{transcript}"
+                ));
                 summary_generator.cache_transcript_fallback(&state_rc, &video_id, transcript);
             }
             Err(generation_error) => {
@@ -493,7 +523,7 @@ pub(super) fn show_transcript_dialog(
 #[cfg(test)]
 mod tests {
     use super::{
-        StartSummaryGenerationError, SummaryGenerationMode, SummaryGenerationTask,
+        PrefetchTrigger, StartSummaryGenerationError, SummaryGenerationMode, SummaryGenerationTask,
         prepare_summary_generation_video,
     };
     use crate::cache::Storage;
@@ -567,7 +597,7 @@ mod tests {
             &mut summaries_in_progress,
             &mut prefetch_attempted,
             "missing-video-id",
-            SummaryGenerationMode::Prefetch,
+            SummaryGenerationMode::Prefetch(PrefetchTrigger::WatchLaterAdded),
         );
 
         assert!(matches!(
@@ -590,7 +620,7 @@ mod tests {
             &mut summaries_in_progress,
             &mut prefetch_attempted,
             video_id,
-            SummaryGenerationMode::Prefetch,
+            SummaryGenerationMode::Prefetch(PrefetchTrigger::WatchLaterAdded),
         );
 
         assert!(matches!(
@@ -612,7 +642,7 @@ mod tests {
             &mut summaries_in_progress,
             &mut prefetch_attempted,
             video_id,
-            SummaryGenerationMode::Prefetch,
+            SummaryGenerationMode::Prefetch(PrefetchTrigger::WatchLaterAdded),
         );
 
         assert!(matches!(
@@ -633,7 +663,7 @@ mod tests {
             &mut summaries_in_progress,
             &mut prefetch_attempted,
             video_id,
-            SummaryGenerationMode::Prefetch,
+            SummaryGenerationMode::Prefetch(PrefetchTrigger::WatchLaterAdded),
         );
 
         assert!(result.is_ok());
@@ -645,14 +675,15 @@ mod tests {
         let video_id = "video-id";
         let (state, _dirs) = test_state(vec![test_video(video_id)]);
         let mut summaries_in_progress = HashSet::new();
-        let mut prefetch_attempted = HashSet::from([video_id.to_string()]);
+        let mut prefetch_attempted =
+            HashSet::from([(video_id.to_string(), PrefetchTrigger::WatchLaterAdded)]);
 
         let result = prepare_summary_generation_video(
             &state,
             &mut summaries_in_progress,
             &mut prefetch_attempted,
             video_id,
-            SummaryGenerationMode::Prefetch,
+            SummaryGenerationMode::Prefetch(PrefetchTrigger::WatchLaterAdded),
         );
 
         assert!(matches!(
@@ -660,6 +691,37 @@ mod tests {
             Err(StartSummaryGenerationError::AlreadyAttempted)
         ));
         assert!(!summaries_in_progress.contains(video_id));
+    }
+
+    #[test]
+    fn prepare_request_retries_exactly_once_after_download() {
+        let video_id = "video-id";
+        let (state, _dirs) = test_state(vec![test_video(video_id)]);
+        let mut summaries_in_progress = HashSet::from([video_id.to_string()]);
+        let mut prefetch_attempted =
+            HashSet::from([(video_id.to_string(), PrefetchTrigger::WatchLaterAdded)]);
+        let mut retry = |summaries_in_progress: &mut HashSet<String>| {
+            prepare_summary_generation_video(
+                &state,
+                summaries_in_progress,
+                &mut prefetch_attempted,
+                video_id,
+                SummaryGenerationMode::Prefetch(PrefetchTrigger::DownloadFinished),
+            )
+        };
+
+        // Being refused while the first attempt runs must not use up the retry.
+        assert!(matches!(
+            retry(&mut summaries_in_progress),
+            Err(StartSummaryGenerationError::AlreadyInProgress)
+        ));
+        summaries_in_progress.clear();
+        assert!(retry(&mut summaries_in_progress).is_ok());
+        summaries_in_progress.clear();
+        assert!(matches!(
+            retry(&mut summaries_in_progress),
+            Err(StartSummaryGenerationError::AlreadyAttempted)
+        ));
     }
 
     #[test]
@@ -726,12 +788,9 @@ mod tests {
     #[tokio::test]
     async fn wait_returns_stream_error() {
         let (tx, rx) = async_channel::bounded(1);
-        tx.send(Err(SummaryError::NoSummaryOrTranscript {
-            gemini: "provider failed".to_string(),
-            transcript: "none".to_string(),
-        }))
-        .await
-        .expect("error send should succeed");
+        tx.send(Err(SummaryError::NoTranscript("none".to_string())))
+            .await
+            .expect("error send should succeed");
 
         let result = SummaryGenerationTask {
             video_id: "video-id".to_string(),
@@ -740,10 +799,7 @@ mod tests {
         .wait()
         .await;
 
-        assert!(matches!(
-            result,
-            Err(SummaryError::NoSummaryOrTranscript { .. })
-        ));
+        assert!(matches!(result, Err(SummaryError::NoTranscript(_))));
     }
 
     #[tokio::test]

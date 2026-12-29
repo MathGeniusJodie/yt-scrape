@@ -37,8 +37,8 @@ pub enum TranscriptError {
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
     /// `yt-dlp` did not successfully download subtitles.
-    #[error("yt-dlp failed to fetch subtitles")]
-    SubtitleFetchFailed,
+    #[error("yt-dlp failed to fetch subtitles: {stderr}")]
+    SubtitleFetchFailed { stderr: String },
     /// No subtitle artifact could be located after download.
     #[error("no subtitle file found for video {video_id}")]
     SubtitleFileNotFound { video_id: String },
@@ -154,13 +154,14 @@ async fn fetch_transcript_in(
 ) -> Result<String, TranscriptError> {
     let output_template = fetch_dir.join(format!("{video_id}.%(ext)s"));
 
-    // Run yt-dlp to download auto-generated subtitles in json3 format.
+    // Uploader-written subtitles win over auto-generated ones when both exist.
     let output = run_yt_dlp_subtitle_command(SubtitleRateLimiter::global(), video_id, || {
         let mut command = super::nice_command("yt-dlp");
         command
             .arg("--cookies-from-browser")
             .arg(super::cookies_browser())
-            .arg("--write-auto-sub")
+            .arg("--write-subs")
+            .arg("--write-auto-subs")
             .arg("--sub-format")
             .arg("json3")
             .arg("--skip-download")
@@ -177,7 +178,9 @@ async fn fetch_transcript_in(
     .await?;
 
     if !output.status.success() {
-        return Err(TranscriptError::SubtitleFetchFailed);
+        return Err(TranscriptError::SubtitleFetchFailed {
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
     }
 
     // Find the downloaded subtitle file (could be .en.json3, .en-US.json3, etc.).

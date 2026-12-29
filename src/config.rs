@@ -1,7 +1,6 @@
 //! Process configuration read once at startup, so API keys and model choices
 //! are not re-read from the environment deep inside call stacks.
 
-const GEMINI_FLASH_MODEL: &str = "gemini-3.5-flash";
 const DEFAULT_OPENROUTER_MODELS: [&str; 1] = ["@preset/cheap"];
 
 /// Immutable application configuration sourced from the environment.
@@ -9,10 +8,6 @@ const DEFAULT_OPENROUTER_MODELS: [&str; 1] = ["@preset/cheap"];
 pub struct Config {
     /// `YouTube` Data API key (`GOOGLE_API_KEY`); `None` when unset or blank.
     pub google_api_key: Option<String>,
-    /// Gemini API key (`GEMINI_API_KEY`); `None` when unset or blank.
-    pub gemini_api_key: Option<String>,
-    /// Gemini model name (`GEMINI_MODEL`, with a flash default).
-    pub gemini_model: String,
     /// `OpenRouter` API key (`OPENROUTER_API_KEY`); `None` when unset or blank.
     pub openrouter_api_key: Option<String>,
     /// `OpenRouter` model list (`OPENROUTER_MODELS`, comma-separated) with the
@@ -46,9 +41,6 @@ impl Config {
     pub fn from_env() -> Self {
         Self {
             google_api_key: non_empty_env("GOOGLE_API_KEY"),
-            gemini_api_key: non_empty_env("GEMINI_API_KEY"),
-            gemini_model: non_empty_env("GEMINI_MODEL")
-                .unwrap_or_else(|| GEMINI_FLASH_MODEL.to_string()),
             openrouter_api_key: non_empty_env("OPENROUTER_API_KEY"),
             openrouter_models: parse_openrouter_models(
                 non_empty_env("OPENROUTER_MODELS").as_deref(),
